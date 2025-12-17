@@ -1,0 +1,8 @@
+# requirements.txt
+loguru
+pandas
+numpy
+fire
+pathlib
+python-dateutil
+pytz
