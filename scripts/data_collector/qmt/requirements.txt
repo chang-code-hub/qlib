@@ -1,8 +1,9 @@
-# requirements.txt
+# requirements for QMT data collector
+# Note: xtquant is provided by the QMT client and is not available on PyPI.
 loguru
 pandas
 numpy
 fire
-pathlib
 python-dateutil
 pytz
+baostock

@@ -1,193 +1,258 @@
-import abc
-import math
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 import sys
 import copy
-import time
-from datetime import datetime, timezone, timedelta
-import importlib
-from abc import ABC
-import multiprocessing
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable
 
 import fire
-import requests
 import numpy as np
 import pandas as pd
 from loguru import logger
 from xtquant import xtdata
-from dateutil.tz import tzlocal
-
-import qlib
-from qlib.data import D
-from qlib.tests.data import GetData
-from qlib.utils import code_to_fname, fname_to_code, exists_qlib_data
-from qlib.constant import REG_CN as REGION_CN
-import os
 
 CUR_DIR = Path(__file__).resolve().parent
 sys.path.append(str(CUR_DIR.parent.parent))
 
-
-#
-# from dump_bin import DumpDataUpdate
-# from data_collector.base import BaseCollector, BaseNormalize, BaseRun, Normalize
-# from data_collector.utils import (
-#     deco_retry,
-#     get_calendar_list,
-#     get_hs_stock_symbols,
-#     get_us_stock_symbols,
-#     get_in_stock_symbols,
-#     get_br_stock_symbols,
-#     generate_minutes_calendar_from_daily,
-#     calc_adjusted_price,
-# )
+from dump_bin import DumpDataAll
+from data_collector.base import BaseCollector, BaseNormalize, BaseRun, Normalize
+from data_collector.utils import generate_minutes_calendar_from_daily
 
 
-class QMTBase(abc.ABC):
-    all_indices = [
-        # 大盘综合指数
-        '000001.SH',  # 上证指数
-        '399001.SZ',  # 深证成指
-        '399006.SZ',  # 创业板指
-        '000688.SH',  # 科创50
-
-        # 沪深300系列
-        '000300.SH',  # 沪深300
-        '000905.SH',  # 中证500
-        '000852.SH',  # 中证1000
-        '000906.SH',  # 中证800
-        '000985.SH',  # 中证全指
+class QMTBase:
+    INDEX_SECTORS = [
+        # (代码, QMT板块名称, instruments文件名)
+        ("000001.SH", "上证指数", "szzz"),
+        ("399001.SZ", "深证成指", "szcz"),
+        ("399006.SZ", "创业板指", "cybz"),
+        ("000688.SH", "科创50", "kc50"),
+        ("000300.SH", "沪深300", "csi300"),
+        ("000905.SH", "中证500", "csi500"),
+        ("000852.SH", "中证1000", "csi1000"),
+        ("000906.SH", "中证800", "csi800"),
+        ("000985.SH", "中证全指", "csiall"),
     ]
+    all_indices = [s[0] for s in INDEX_SECTORS]
 
-    INTERVAL_1min = "1min"
-    INTERVAL_1d = "1d"
-    DEFAULT_START_DATETIME_1D = '20100101'
-    DEFAULT_START_DATETIME_1MIN = '20200101'
-    DEFAULT_END_DATETIME_1D = pd.Timestamp(datetime.now() + pd.Timedelta(days=1)).date().strftime('%Y%m%d')
-    DEFAULT_END_DATETIME_1MIN = DEFAULT_END_DATETIME_1D
 
+class QMTCollector(BaseCollector, QMTBase):
     def __init__(
-            self,
-            start=None,
-            end=None,
-            interval="1d",
+        self,
+        save_dir,
+        start=None,
+        end=None,
+        interval="1d",
+        max_workers=1,
+        max_collector_count=2,
+        delay=0,
+        check_data_length=None,
+        limit_nums=None,
+        sector="沪深A股",
     ):
-        if end == None:
-            if interval == "d":
-                end = self.DEFAULT_END_DATETIME_1D
-            else:
-                end = self.DEFAULT_END_DATETIME_1MIN
+        self.sector = sector
+        super().__init__(
+            save_dir=save_dir,
+            start=start,
+            end=end,
+            interval=interval,
+            max_workers=max_workers,
+            max_collector_count=max_collector_count,
+            delay=delay,
+            check_data_length=check_data_length,
+            limit_nums=limit_nums,
+        )
+        # QMT 接口使用 yyyyMMdd 格式
+        self._qmt_start = self.start_datetime.strftime("%Y%m%d")
+        self._qmt_end = self.end_datetime.strftime("%Y%m%d")
 
-        if start == None:
-            if interval == "d":
-                start = self.DEFAULT_START_DATETIME_1D
-            else:
-                start = self.DEFAULT_START_DATETIME_1MIN
-        self.start_datetime = start
-        self.end_datetime = end
-        self.interval = interval
-        self.instrument_list = sorted(set(self.get_instrument_list()))
-
-    def get_instrument_list(self) -> Iterable[str]:
-        stocks = xtdata.get_stock_list_in_sector('沪深A股');
-        symbols = self.all_indices + stocks
-        logger.info(f"沪深A股 {len(stocks)}, 沪深指数 {len(self.all_indices)}")
+    def get_instrument_list(self):
+        stocks = xtdata.get_stock_list_in_sector(self.sector)
+        symbols = self.all_indices + list(stocks)
+        logger.info(f"{self.sector} {len(stocks)}, 沪深指数 {len(self.all_indices)}")
         return symbols
 
-    def get_calendar_list(self) -> Iterable[str]:
-        timestamps_ms = xtdata.get_trading_dates('SH', start_time=self.start_datetime, end_time=self.end_datetime)
+    def normalize_symbol(self, symbol: str):
+        # 000001.SZ -> sz000001
+        code, exchange = symbol.split(".")
+        return f"{exchange.lower()}{code}"
 
-        # 创建UTC+8时区
-        china_tz = timezone(timedelta(hours=8))
+    def normalize_end_datetime(self, end_datetime):
+        """覆盖默认 end：16点后取今天，否则取上一个已收盘的交易日"""
+        if end_datetime is not None:
+            return pd.Timestamp(str(end_datetime))
 
-        # 批量转换
-        result = [
-            datetime.fromtimestamp(ts / 1000, tz=china_tz).strftime('%Y%m%d')
-            for ts in timestamps_ms
+        now = pd.Timestamp.now(tz="Asia/Shanghai")
+        if now.hour >= 16:
+            return now.normalize().tz_localize(None)
+
+        # 16点前，取上一个交易日
+        start_str = (now - pd.Timedelta(days=14)).strftime("%Y%m%d")
+        end_str = now.strftime("%Y%m%d")
+        recent_dates = xtdata.get_trading_dates("SH", start_time=start_str, end_time=end_str)
+        trading_days = [
+            pd.Timestamp(ts, unit="ms", tz="UTC").tz_convert("Asia/Shanghai").tz_localize(None)
+            for ts in recent_dates
         ]
-        # 获取转换后的数组
-        return result
+        today = now.normalize().tz_localize(None)
+        if today in trading_days and len(trading_days) >= 2:
+            return trading_days[-2]
+        elif trading_days:
+            return trading_days[-1]
+        return today
 
+    def _download_qmt_data(self):
+        """先将缺失数据批量下载到 QMT 本地缓存"""
+        _remote_interval = "1m" if self.interval in ["1m", "1min"] else "1d"
 
-class QMTCollector(QMTBase, ABC):
-    def __init__(
-            self,
-            start=None,
-            end=None,
-            interval="1d",
-    ):
-        super(QMTCollector, self).__init__(start, end, interval)
-        self.mini_symbol_map = {}
+        def _has_data(stock_code, check_time):
+            res = xtdata.get_local_data(
+                field_list=["open", "suspendFlag"],
+                stock_list=[stock_code],
+                period=_remote_interval,
+                start_time=check_time,
+                end_time=check_time,
+                count=1,
+            )
+            df = res.get(stock_code)
+            if df is None or df.empty:
+                return False
+            if "open" not in df.columns or "suspendFlag" not in df.columns:
+                return False
+            if df["suspendFlag"].iloc[0] != 1 and np.isnan(df["open"].iloc[0]):
+                return False
+            return True
 
-    @property
-    def _timezone(self):
-        return "Asia/Shanghai"
-
-    def download_qmt_data(self, symbols, interval, start, end):
-        interval = "1m" if interval in ["1m", "1min"] else interval
-        interval = "1d" if interval in ["1day", "1d"] else interval
-        dates = self.get_calendar_list()
-        last_date = dates[-1]
+        # 获取 [_qmt_start, _qmt_end] 内的实际交易日，避免 start/end 本身不是交易日导致误判
+        trading_dates = xtdata.get_trading_dates("SH", start_time=self._qmt_start, end_time=self._qmt_end)
+        if not trading_dates:
+            logger.info("该时间段内无交易日，无需下载")
+            return
+        first_day = pd.Timestamp(trading_dates[0], unit="ms", tz="UTC").tz_convert("Asia/Shanghai").strftime("%Y%m%d")
+        last_day = pd.Timestamp(trading_dates[-1], unit="ms", tz="UTC").tz_convert("Asia/Shanghai").strftime("%Y%m%d")
 
         stocks_to_download = []
-        for stock in symbols:
-            res = xtdata.get_local_data(field_list=['open', 'suspendFlag'], stock_list=[stock], period=interval,
-                                        start_time=last_date,
-                                        end_time=last_date,
-                                        count=1)
-            df = res.get(stock)
-            if (df is None
-                    or df.empty):
-                stocks_to_download.append(stock)
-            elif ('open' not in df.columns
-                  or 'suspendFlag' not in df.columns
-                  or (df['suspendFlag'].iloc[0] != 1 and math.isnan(df['open'].iloc[0]))):
+        for stock in self.instrument_list:
+            # 如果 first_day 早于上市日期，用上市日期代替，避免新股误判为数据缺失
+            check_first = first_day
+            try:
+                info = xtdata.get_instrument_detail(stock)
+                open_date = info.get("OpenDate")
+                if open_date and int(open_date) > 0 and int(open_date) > int(first_day):
+                    check_first = str(open_date)
+            except Exception:
+                pass
+
+            if not _has_data(stock, check_first) or not _has_data(stock, last_day):
                 stocks_to_download.append(stock)
 
-                # 如果没有需要下载的股票，直接返回
         if not stocks_to_download:
             logger.info("没有需要补充的数据")
             return
 
         total = len(stocks_to_download)
-        logger.info(f"补充 {total} 股票数据")
-        log_step = 1 if interval == '1m' else 100
+        logger.info(f"补充 {total} 支股票/指数到 QMT 本地缓存")
+        log_step = 1 if _remote_interval == "1m" else 100
         for index, symbol in enumerate(stocks_to_download):
-            xtdata.download_history_data(symbol,
-                                         period=interval,
-                                         start_time=start,
-                                         end_time=end,
-                                         # callback=None,
-                                         incrementally=False)
+            xtdata.download_history_data(
+                symbol,
+                period=_remote_interval,
+                start_time=self._qmt_start,
+                end_time=self._qmt_end,
+                incrementally=True,
+            )
             if index == (total - 1) or (index + 1) % log_step == 0:
                 percentage = (index + 1.0) / total * 100.0
                 logger.info(f"下载 {(index + 1)}/{total}({percentage:.2f}%)")
 
-    def collector_data(self):
+    def get_data(
+        self, symbol: str, interval: str, start_datetime: pd.Timestamp, end_datetime: pd.Timestamp
+    ) -> pd.DataFrame:
+        _remote_interval = "1m" if interval in ["1m", "1min"] else "1d"
+        start_str = start_datetime.strftime("%Y%m%d")
+        end_str = end_datetime.strftime("%Y%m%d")
 
-        _instrument_list = self.instrument_list
-        _remote_interval = "1m" if self.interval == self.INTERVAL_1min else self.interval
-
-        self.download_qmt_data(
-            _instrument_list,
-            interval=_remote_interval,
-            start=self.start_datetime,
-            end=self.end_datetime,
+        res = xtdata.get_market_data(
+            field_list=["time", "open", "high", "low", "close", "volume", "amount"],
+            stock_list=[symbol],
+            period=_remote_interval,
+            start_time=start_str,
+            end_time=end_str,
+            count=-1,
         )
 
+        # QMT 返回格式: {field: DataFrame(index=stock, columns=date/time)}
+        if symbol not in res["time"].index:
+            return pd.DataFrame()
 
-class QMTNormalize(QMTBase, ABC):
+        time_series = res["time"].loc[symbol]
+        if len(time_series) == 0:
+            return pd.DataFrame()
 
-    def __init__(
-            self,
-            start=None,
-            end=None,
-            interval="1d",
-            output_dir='./qlib_data'
-    ):
-        super(QMTNormalize, self).__init__(start, end, interval)
-        self.output_dir = output_dir
+        # QMT 返回的毫秒时间戳是 UTC，需先转北京时间再格式化
+        dt_utc = pd.to_datetime(time_series.values, unit="ms", utc=True)
+        dt_bj = dt_utc.tz_convert("Asia/Shanghai")
+
+        df = pd.DataFrame(
+            {
+                "date": dt_bj,
+                "open": res["open"].loc[symbol].values,
+                "high": res["high"].loc[symbol].values,
+                "low": res["low"].loc[symbol].values,
+                "close": res["close"].loc[symbol].values,
+                "volume": res["volume"].loc[symbol].values,
+                "amount": res["amount"].loc[symbol].values,
+            }
+        )
+
+        if _remote_interval == "1d":
+            df["date"] = df["date"].dt.strftime("%Y-%m-%d")
+        else:
+            df["date"] = df["date"].dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        return df
+
+    def save_instrument(self, symbol, df: pd.DataFrame):
+        if df is None or df.empty:
+            logger.warning(f"{symbol} is empty")
+            return
+
+        from qlib.utils import code_to_fname
+
+        symbol = self.normalize_symbol(symbol)
+        symbol = code_to_fname(symbol)
+        instrument_path = self.save_dir.joinpath(f"{symbol}.csv")
+        df["symbol"] = symbol
+
+        # 如果旧 CSV 的时间范围和新数据一致，跳过写入
+        if instrument_path.exists():
+            try:
+                old_df = pd.read_csv(instrument_path)
+                if (
+                    not old_df.empty
+                    and "date" in old_df.columns
+                    and old_df["date"].min() == df["date"].min()
+                    and old_df["date"].max() == df["date"].max()
+                ):
+                    return
+            except Exception:
+                pass
+            instrument_path.unlink()
+
+        df.to_csv(instrument_path, index=False)
+
+    def collector_data(self):
+        # 先下载到 QMT 本地缓存
+        self._download_qmt_data()
+        # 再调用父类方法读取并保存 CSV
+        super().collector_data()
+
+
+class QMTNormalize(BaseNormalize):
+    COLUMNS = ["open", "close", "high", "low", "volume"]
+
+    def __init__(self, date_field_name: str = "date", symbol_field_name: str = "symbol", **kwargs):
+        super().__init__(date_field_name=date_field_name, symbol_field_name=symbol_field_name, **kwargs)
 
     @staticmethod
     def calc_change(df: pd.DataFrame, last_close: float) -> pd.Series:
@@ -199,237 +264,187 @@ class QMTNormalize(QMTBase, ABC):
         change_series = _tmp_series / _tmp_shift_series - 1
         return change_series
 
-    def normalize(self) -> pd.DataFrame:
-        # normalize
-        symbols = self.get_calendar_list()
+    def _get_calendar_list(self) -> Iterable[pd.Timestamp]:
+        _interval = self.kwargs.get("interval", "1d")
+        _remote_interval = "1m" if _interval in ["1m", "1min"] else "1d"
+        _start = self.kwargs.get("start_datetime") or "20100101"
+        _end = self.kwargs.get("end_datetime") or "20990101"
+        timestamps_ms = xtdata.get_trading_dates("SH", start_time=_start, end_time=_end)
+        # QMT 返回的毫秒时间戳是 UTC，需转北京时间后再 naive 化，与 source CSV 对齐
+        daily_calendar = [
+            pd.Timestamp(ts, unit="ms", tz="UTC").tz_convert("Asia/Shanghai").tz_localize(None)
+            for ts in timestamps_ms
+        ]
 
-        # 获取数据
-        data_dict = {}
-        for symbol in symbols:
-            data = xtdata.get_market_data(
-                field_list=['open', 'high', 'low', 'close', 'volume', 'amount'],
-                stock_list=[symbol],
-                period=self.interval,
-                start_time=self.start_datetime,
-                end_time=self.end_datetime,
-                count=-1
+        if _remote_interval == "1d":
+            return daily_calendar
+
+        return generate_minutes_calendar_from_daily(
+            daily_calendar, freq="1min", am_range=("09:30:00", "11:29:00"), pm_range=("13:00:00", "14:59:00")
+        )
+
+    @staticmethod
+    def normalize_qmt(
+        df: pd.DataFrame,
+        calendar_list: list = None,
+        date_field_name: str = "date",
+        symbol_field_name: str = "symbol",
+        last_close: float = None,
+    ):
+        if df.empty:
+            return df
+
+        symbol = df.loc[df[symbol_field_name].first_valid_index(), symbol_field_name]
+        columns = copy.deepcopy(QMTNormalize.COLUMNS)
+        df = df.copy()
+        df.set_index(date_field_name, inplace=True)
+        df.index = pd.to_datetime(df.index)
+        df = df[~df.index.duplicated(keep="first")]
+
+        if calendar_list is not None:
+            df = df.reindex(
+                pd.DataFrame(index=calendar_list)
+                .loc[pd.Timestamp(df.index.min()).date() : pd.Timestamp(df.index.max()).date() + pd.Timedelta(days=1)]
+                .index
             )
-            data_dict[symbol] = pd.DataFrame({
-                '$open': data['open'].flatten(),
-                '$high': data['high'].flatten(),
-                '$low': data['low'].flatten(),
-                '$close': data['close'].flatten(),
-                '$volume': data['volume'].flatten(),
-                '$amount': data['amount'].flatten()
-            }, index=data['time'])
 
-    def convert_to_qlib_format(self, data_dict):
-        """
-        将QMT数据转换为QLib格式
-        """
-        # 创建目录结构
-        calendar_dir = os.path.join(self.output_dir, 'calendars')
-        features_dir = os.path.join(self.output_dir, 'features')
-        os.makedirs(calendar_dir, exist_ok=True)
-        os.makedirs(features_dir, exist_ok=True)
+        df.sort_index(inplace=True)
+        df.loc[(df["volume"] <= 0) | np.isnan(df["volume"]), list(set(df.columns) - {symbol_field_name})] = np.nan
 
-        all_dates = set()
+        df["change"] = QMTNormalize.calc_change(df, last_close)
 
-        # 处理每个股票
-        for symbol, df in data_dict.items():
-            # 处理股票代码格式
-            qlib_symbol = symbol.replace('.', '_')  # 000001.SZ -> 000001_SZ
+        columns += ["change"]
+        df.loc[(df["volume"] <= 0) | np.isnan(df["volume"]), columns] = np.nan
 
-            # 创建股票目录
-            stock_dir = os.path.join(features_dir, qlib_symbol)
-            os.makedirs(stock_dir, exist_ok=True)
+        df[symbol_field_name] = symbol
+        df.index.names = [date_field_name]
+        return df.reset_index()
 
-            # 保存数据为parquet格式（QLib支持的格式）
-            df.to_parquet(os.path.join(stock_dir, f'{qlib_symbol}.parquet'))
-
-            # 收集所有日期
-            all_dates.update(df.index.strftime('%Y-%m-%d').tolist())
-
-        # 生成日历文件
-        calendar_dates = sorted(list(all_dates))
-        with open(os.path.join(calendar_dir, 'day.txt'), 'w') as f:
-            f.write('\n'.join(calendar_dates))
-
-        # 生成instrument文件
-        instruments = [f"{s.replace('.', '_')}" for s in data_dict.keys()]
-        instruments_dir = os.path.join(self.output_dir, 'instruments')
-        os.makedirs(instruments_dir, exist_ok=True)
-
-        # 按市场分类
-        sh_stocks = [s for s in instruments if s.endswith('_SH')]
-        sz_stocks = [s for s in instruments if s.endswith('_SZ')]
-
-        # 上证
-        with open(os.path.join(instruments_dir, 'all.txt'), 'w') as f:
-            f.write('\n'.join(instruments))
-
-        with open(os.path.join(instruments_dir, 'csi300.txt'), 'w') as f:
-            f.write('\n'.join(sh_stocks[:100] + sz_stocks[:200]))  # 示例
-
-        return self.output_dir
+    def normalize(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = self.normalize_qmt(df, self._calendar_list, self._date_field_name, self._symbol_field_name)
+        return df
 
 
-class Run(abc.ABC):
-    def __init__(self, interval="1d"):
-        self._cur_module = importlib.import_module("collector")
-        self.interval = interval
+class QMTNormalize1d(QMTNormalize):
+    pass
 
-    @property
-    def region(self):
-        return f"CN"
+
+class QMTNormalize1min(QMTNormalize):
+    pass
+
+
+class Run(BaseRun):
+    def __init__(self, source_dir=None, normalize_dir=None, max_workers=1, interval="1d"):
+        super().__init__(source_dir, normalize_dir, max_workers, interval)
 
     @property
     def collector_class_name(self):
-        return f"QMTCollector"
+        return "QMTCollector"
 
     @property
     def normalize_class_name(self):
-        return f"QMTNormalize"
-        # return f"QMTNormalize{self.interval}"
+        return f"QMTNormalize{self.interval.capitalize()}"
 
-    # 将start和end转换为yyyyMMdd格式
-    def convert_to_yyyymmdd(self, date_str):
-        """将日期字符串转换为yyyyMMdd格式"""
-        if isinstance(date_str, str):
-            # 如果已经是yyyyMMdd格式，直接返回
-            if len(date_str) == 8 and date_str.isdigit():
-                return date_str
-            # 否则尝试解析并格式化
-            try:
-                parsed_date = pd.Timestamp(date_str)
-                return parsed_date.strftime("%Y%m%d")
-            except Exception:
-                # 如果解析失败，保持原样
-                return date_str
-        elif isinstance(date_str, (pd.Timestamp, datetime)):
-            return date_str.strftime("%Y%m%d")
-        elif date_str:
-            return str(date_str)
-        return date_str
+    @property
+    def default_base_dir(self):
+        return CUR_DIR
 
     def download_data(
-            self,
-            start=None,
-            end=None,
-            **kwargs,
+        self,
+        max_collector_count=2,
+        delay=0,
+        start=None,
+        end=None,
+        check_data_length=None,
+        limit_nums=None,
+        sector="沪深A股",
     ):
-        if self.interval == "1d" and pd.Timestamp(end) > pd.Timestamp(datetime.now().strftime("%Y-%m-%d")):
+        if self.interval == "1d" and pd.Timestamp(end) > pd.Timestamp(pd.Timestamp.now().strftime("%Y-%m-%d")):
             raise ValueError(f"end_date: {end} is greater than the current date.")
 
-        # 转换start和end参数
-        converted_start = self.convert_to_yyyymmdd(start)
-        converted_end = self.convert_to_yyyymmdd(end)
+        super().download_data(
+            max_collector_count=max_collector_count,
+            delay=delay,
+            start=start,
+            end=end,
+            check_data_length=check_data_length,
+            limit_nums=limit_nums,
+            sector=sector,
+        )
 
-        _class = getattr(self._cur_module, self.collector_class_name)
-        _class(
-            start=converted_start,
-            end=converted_end,
-            interval=self.interval,
-            **kwargs,
-        ).collector_data()
-
-    def normalize_data(
-            self,
-            start=None,
-            end=None,
-            output_dir: str = None,
-            **kwargs,
-    ):
-        if self.interval == "1d" and pd.Timestamp(end) > pd.Timestamp(datetime.now().strftime("%Y-%m-%d")):
-            raise ValueError(f"end_date: {end} is greater than the current date.")
-        converted_start = self.convert_to_yyyymmdd(start)
-        converted_end = self.convert_to_yyyymmdd(end)
+    def normalize_data(self, date_field_name: str = "date", symbol_field_name: str = "symbol", **kwargs):
         _class = getattr(self._cur_module, self.normalize_class_name)
-        _class(
-            start=converted_start,
-            end=converted_end,
-            output_dir=output_dir,
+        yc = Normalize(
+            source_dir=self.source_dir,
+            target_dir=self.normalize_dir,
+            normalize_class=_class,
+            max_workers=self.max_workers,
+            date_field_name=date_field_name,
+            symbol_field_name=symbol_field_name,
             interval=self.interval,
+            start_datetime=kwargs.get("start"),
+            end_datetime=kwargs.get("end"),
             **kwargs,
-        ).normalize()
+        )
+        yc.normalize()
 
-    #
-    # def update_data_to_bin(
-    #         self,
-    #         qlib_data_1d_dir: str,
-    #         end_date: str = None,
-    #
-    #         exists_skip: bool = False,
-    # ):
-    #     """update yahoo data to bin
-    #
-    #     Parameters
-    #     ----------
-    #     qlib_data_1d_dir: str
-    #         the qlib data to be updated for yahoo, usually from: https://github.com/microsoft/qlib/tree/main/scripts#download-cn-data
-    #
-    #     end_date: str
-    #         end datetime, default ``pd.Timestamp(trading_date + pd.Timedelta(days=1))``; open interval(excluding end)
-    #     exists_skip: bool
-    #         exists skip, by default False
-    #     Notes
-    #     -----
-    #         If the data in qlib_data_dir is incomplete, np.nan will be populated to trading_date for the previous trading day
-    #
-    #     Examples
-    #     -------
-    #         $ python collector.py update_data_to_bin --qlib_data_1d_dir <user data dir> --trading_date <start date> --end_date <end date>
-    #     """
-    #
-    #     if self.interval.lower() != "1d":
-    #         logger.warning(f"currently supports 1d data updates: --interval 1d")
-    #
-    #     # download qlib 1d data
-    #     qlib_data_1d_dir = str(Path(qlib_data_1d_dir).expanduser().resolve())
-    #     if not exists_qlib_data(qlib_data_1d_dir):
-    #         GetData().qlib_data(
-    #             target_dir=qlib_data_1d_dir, interval=self.interval, region=self.region, exists_skip=exists_skip
-    #         )
-    #
-    #     # start/end date
-    #     calendar_df = pd.read_csv(Path(qlib_data_1d_dir).joinpath("calendars/day.txt"))
-    #     trading_date = (pd.Timestamp(calendar_df.iloc[-1, 0]) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    #
-    #     if end_date is None:
-    #         end_date = (pd.Timestamp(trading_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    #
-    #     # download data from yahoo
-    #     # NOTE: when downloading data from QMTFinance, max_workers is recommended to be 1
-    #     self.download_data(start=trading_date, end=end_date)
-    #     # NOTE: a larger max_workers setting here would be faster
-    #     self.max_workers = (
-    #         max(multiprocessing.cpu_count() - 2, 1)
-    #         if self.max_workers is None or self.max_workers <= 1
-    #         else self.max_workers
-    #     )
-    #     # normalize data
-    #     self.normalize_data_1d_extend(qlib_data_1d_dir)
-    #
-    #     # dump bin
-    #     _dump = DumpDataUpdate(
-    #         data_path=self.normalize_dir,
-    #         qlib_dir=qlib_data_1d_dir,
-    #         exclude_fields="symbol,date",
-    #         max_workers=self.max_workers,
-    #     )
-    #     _dump.dump()
-    #
-    #     # parse index
-    #     _region = self.region.lower()
-    #     if _region not in ["cn", "us"]:
-    #         logger.warning(f"Unsupported region: region={_region}, component downloads will be ignored")
-    #         return
-    #     index_list = ["CSI100", "CSI300"] if _region == "cn" else ["SP500", "NASDAQ100", "DJIA", "SP400"]
-    #     get_instruments = getattr(
-    #         importlib.import_module(f"data_collector.{_region}_index.collector"), "get_instruments"
-    #     )
-    #     for _index in index_list:
-    #         get_instruments(str(qlib_data_1d_dir), _index, market_index=f"{_region}_index")
+    def dump_bin(
+        self,
+        qlib_dir: str,
+        freq: str = "day",
+        exclude_fields: str = "symbol,date",
+        max_workers: int = 16,
+    ):
+        """将 normalize 后的 CSV 转为 qlib bin 格式"""
+        _dump = DumpDataAll(
+            data_path=self.normalize_dir,
+            qlib_dir=qlib_dir,
+            freq=freq,
+            max_workers=max_workers,
+            date_field_name="date",
+            symbol_field_name="symbol",
+            exclude_fields=exclude_fields,
+        )
+        _dump.dump()
+
+    @staticmethod
+    def dump_index_instruments(qlib_dir: str):
+        """为每个板块/指数生成成分股 instruments 文件"""
+        qlib_dir = Path(qlib_dir).expanduser().resolve()
+        instruments_dir = qlib_dir / "instruments"
+        instruments_dir.mkdir(parents=True, exist_ok=True)
+
+        # 读取 all.txt 获取每个 symbol 的 start/end
+        all_txt = instruments_dir / "all.txt"
+        symbol_dates = {}
+        if all_txt.exists():
+            with open(all_txt, "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.strip().split("\t")
+                    if len(parts) >= 3:
+                        symbol_dates[parts[0]] = (parts[1], parts[2])
+
+        for _, sector_name, index_name in QMTBase.INDEX_SECTORS:
+            try:
+                stocks = xtdata.get_stock_list_in_sector(sector_name)
+                if not stocks:
+                    continue
+
+                out_path = instruments_dir / f"{index_name}.txt"
+
+                lines = []
+                for stock in sorted(stocks):
+                    s_code, s_ex = stock.split(".")
+                    qlib_symbol = f"{s_ex.upper()}{s_code}"
+                    start, end = symbol_dates.get(qlib_symbol, ("2000-01-01", "2099-12-31"))
+                    lines.append(f"{qlib_symbol}\t{start}\t{end}")
+
+                with open(out_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines))
+
+                logger.info(f"{sector_name} ({index_name}): {len(stocks)} 只成分股写入 {out_path.name}")
+            except Exception as e:
+                logger.warning(f"获取 {sector_name} 成分股失败: {e}")
 
 
 if __name__ == "__main__":
