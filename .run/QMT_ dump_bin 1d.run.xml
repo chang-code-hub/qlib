@@ -1,18 +1,23 @@
 <component name="ProjectRunConfigurationManager">
-  <configuration default="false" name="QMT: dump_bin 1min" type="PythonConfigurationType" factoryName="Python">
+  <configuration default="false" name="QMT: dump_bin 1d" type="PythonConfigurationType" factoryName="Python">
     <module name="qlib" />
+    <option name="ENV_FILES" value="" />
     <option name="INTERPRETER_OPTIONS" value="" />
     <option name="PARENT_ENVS" value="true" />
     <envs>
       <env name="PYTHONUNBUFFERED" value="1" />
     </envs>
     <option name="SDK_HOME" value="$PROJECT_DIR$/.venv/Scripts/python.exe" />
+    <option name="SDK_NAME" value="Python 3.12 (qlib)" />
     <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$" />
     <option name="IS_MODULE_SDK" value="false" />
     <option name="ADD_CONTENT_ROOTS" value="true" />
     <option name="ADD_SOURCE_ROOTS" value="true" />
+    <option name="DEBUG_JUST_MY_CODE" value="true" />
+    <EXTENSION ID="PythonCoverageRunConfigurationExtension" runner="coverage.py" />
+    <option name="RUN_TOOL" value="" />
     <option name="SCRIPT_NAME" value="$PROJECT_DIR$/scripts/data_collector/qmt/collector.py" />
-    <option name="PARAMETERS" value="dump_bin --qlib_dir $PROJECT_DIR$/scripts/data_collector/qmt/qlib_data_1min --freq 1min" />
+    <option name="PARAMETERS" value="dump_bin --qlib_dir $PROJECT_DIR$/scripts/data_collector/qmt/qlib_data --freq day" />
     <option name="SHOW_COMMAND_LINE" value="false" />
     <option name="EMULATE_TERMINAL" value="true" />
     <option name="MODULE_MODE" value="false" />

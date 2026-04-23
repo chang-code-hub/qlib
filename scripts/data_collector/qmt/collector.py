@@ -106,12 +106,14 @@ class QMTCollector(BaseCollector, QMTBase):
         _remote_interval = "1m" if self.interval in ["1m", "1min"] else "1d"
 
         def _has_data(stock_code, check_time):
+            # 分钟级数据 start_time == end_time 会返回空，end_time 需往后延一天
+            end_time = (pd.Timestamp(check_time) + pd.Timedelta(days=1)).strftime("%Y%m%d") if _remote_interval == "1m" else check_time
             res = xtdata.get_local_data(
                 field_list=["open", "suspendFlag"],
                 stock_list=[stock_code],
                 period=_remote_interval,
                 start_time=check_time,
-                end_time=check_time,
+                end_time=end_time,
                 count=1,
             )
             df = res.get(stock_code)
@@ -143,7 +145,10 @@ class QMTCollector(BaseCollector, QMTBase):
             except Exception:
                 pass
 
-            if not _has_data(stock, check_first) or not _has_data(stock, last_day):
+            if _remote_interval == "1m":
+                if not _has_data(stock, last_day):
+                    stocks_to_download.append(stock)
+            elif not _has_data(stock, check_first) or not _has_data(stock, last_day):
                 stocks_to_download.append(stock)
 
         if not stocks_to_download:
@@ -172,36 +177,34 @@ class QMTCollector(BaseCollector, QMTBase):
         start_str = start_datetime.strftime("%Y%m%d")
         end_str = end_datetime.strftime("%Y%m%d")
 
-        res = xtdata.get_market_data(
+        res = xtdata.get_local_data(
             field_list=["time", "open", "high", "low", "close", "volume", "amount"],
             stock_list=[symbol],
             period=_remote_interval,
             start_time=start_str,
             end_time=end_str,
             count=-1,
+            dividend_type="front_ratio",
         )
 
-        # QMT 返回格式: {field: DataFrame(index=stock, columns=date/time)}
-        if symbol not in res["time"].index:
-            return pd.DataFrame()
-
-        time_series = res["time"].loc[symbol]
-        if len(time_series) == 0:
+        # get_local_data 返回格式: {stock_code: DataFrame(columns=field_list)}
+        df = res.get(symbol)
+        if df is None or df.empty:
             return pd.DataFrame()
 
         # QMT 返回的毫秒时间戳是 UTC，需先转北京时间再格式化
-        dt_utc = pd.to_datetime(time_series.values, unit="ms", utc=True)
+        dt_utc = pd.to_datetime(df["time"].values, unit="ms", utc=True)
         dt_bj = dt_utc.tz_convert("Asia/Shanghai")
 
         df = pd.DataFrame(
             {
                 "date": dt_bj,
-                "open": res["open"].loc[symbol].values,
-                "high": res["high"].loc[symbol].values,
-                "low": res["low"].loc[symbol].values,
-                "close": res["close"].loc[symbol].values,
-                "volume": res["volume"].loc[symbol].values,
-                "amount": res["amount"].loc[symbol].values,
+                "open": df["open"].values,
+                "high": df["high"].values,
+                "low": df["low"].values,
+                "close": df["close"].values,
+                "volume": df["volume"].values,
+                "amount": df["amount"].values,
             }
         )
 
@@ -271,10 +274,10 @@ class QMTNormalize(BaseNormalize):
         _end = self.kwargs.get("end_datetime") or "20990101"
         timestamps_ms = xtdata.get_trading_dates("SH", start_time=_start, end_time=_end)
         # QMT 返回的毫秒时间戳是 UTC，需转北京时间后再 naive 化，与 source CSV 对齐
-        daily_calendar = [
+        daily_calendar = sorted(set(
             pd.Timestamp(ts, unit="ms", tz="UTC").tz_convert("Asia/Shanghai").tz_localize(None)
             for ts in timestamps_ms
-        ]
+        ))
 
         if _remote_interval == "1d":
             return daily_calendar
@@ -302,11 +305,10 @@ class QMTNormalize(BaseNormalize):
         df = df[~df.index.duplicated(keep="first")]
 
         if calendar_list is not None:
-            df = df.reindex(
-                pd.DataFrame(index=calendar_list)
-                .loc[pd.Timestamp(df.index.min()).date() : pd.Timestamp(df.index.max()).date() + pd.Timedelta(days=1)]
-                .index
-            )
+            _start = pd.Timestamp(df.index.min()).normalize()
+            _end = pd.Timestamp(df.index.max()).normalize() + pd.Timedelta(days=1)
+            filtered_calendar = [c for c in calendar_list if _start <= c < _end]
+            df = df.reindex(filtered_calendar)
 
         df.sort_index(inplace=True)
         df.loc[(df["volume"] <= 0) | np.isnan(df["volume"]), list(set(df.columns) - {symbol_field_name})] = np.nan
@@ -335,6 +337,10 @@ class QMTNormalize1min(QMTNormalize):
 
 class Run(BaseRun):
     def __init__(self, source_dir=None, normalize_dir=None, max_workers=1, interval="1d"):
+        if source_dir is None:
+            source_dir = CUR_DIR / interval / "source"
+        if normalize_dir is None:
+            normalize_dir = CUR_DIR / interval / "normalize"
         super().__init__(source_dir, normalize_dir, max_workers, interval)
 
     @property
@@ -391,15 +397,16 @@ class Run(BaseRun):
     def dump_bin(
         self,
         qlib_dir: str,
-        freq: str = "day",
+        freq: str = None,
         exclude_fields: str = "symbol,date",
         max_workers: int = 16,
     ):
         """将 normalize 后的 CSV 转为 qlib bin 格式"""
+        _freq = freq or ("day" if self.interval == "1d" else "1min")
         _dump = DumpDataAll(
             data_path=self.normalize_dir,
             qlib_dir=qlib_dir,
-            freq=freq,
+            freq=_freq,
             max_workers=max_workers,
             date_field_name="date",
             symbol_field_name="symbol",
