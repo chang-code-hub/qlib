@@ -1,4 +1,6 @@
+source/
 normalize/
 qlib_data/
-source/
+source_1min/
+normalize_1min/
 qlib_data_1min/

@@ -13,6 +13,7 @@ from loguru import logger
 from xtquant import xtdata
 
 CUR_DIR = Path(__file__).resolve().parent
+QLIB_DATA_DIR = Path.home() / ".qlib" / "qlib_data"
 sys.path.append(str(CUR_DIR.parent.parent))
 
 from dump_bin import DumpDataAll
@@ -50,6 +51,11 @@ class QMTCollector(BaseCollector, QMTBase):
         limit_nums=None,
         sector="沪深A股",
     ):
+        logger.info(
+            f"QMTCollector init: save_dir={save_dir}, start={start}, end={end}, "
+            f"interval={interval}, max_workers={max_workers}, max_collector_count={max_collector_count}, "
+            f"delay={delay}, check_data_length={check_data_length}, limit_nums={limit_nums}, sector={sector}"
+        )
         self.sector = sector
         super().__init__(
             save_dir=save_dir,
@@ -245,10 +251,15 @@ class QMTCollector(BaseCollector, QMTBase):
         df.to_csv(instrument_path, index=False)
 
     def collector_data(self):
+        logger.info(
+            f"collector_data start: interval={self.interval}, start={self.start_datetime}, "
+            f"end={self.end_datetime}, sector={self.sector}, instrument_count={len(self.instrument_list)}"
+        )
         # 先下载到 QMT 本地缓存
         self._download_qmt_data()
         # 再调用父类方法读取并保存 CSV
         super().collector_data()
+        logger.info("collector_data done")
 
 
 class QMTNormalize(BaseNormalize):
@@ -338,9 +349,13 @@ class QMTNormalize1min(QMTNormalize):
 class Run(BaseRun):
     def __init__(self, source_dir=None, normalize_dir=None, max_workers=1, interval="1d"):
         if source_dir is None:
-            source_dir = CUR_DIR / interval / "source"
+            source_dir = QLIB_DATA_DIR / ("source" if interval == "1d" else "source_1min")
         if normalize_dir is None:
-            normalize_dir = CUR_DIR / interval / "normalize"
+            normalize_dir = QLIB_DATA_DIR / ("normalize" if interval == "1d" else "normalize_1min")
+        logger.info(
+            f"Run init: source_dir={source_dir}, normalize_dir={normalize_dir}, "
+            f"max_workers={max_workers}, interval={interval}"
+        )
         super().__init__(source_dir, normalize_dir, max_workers, interval)
 
     @property
@@ -365,6 +380,10 @@ class Run(BaseRun):
         limit_nums=None,
         sector="沪深A股",
     ):
+        logger.info(
+            f"download_data: max_collector_count={max_collector_count}, delay={delay}, start={start}, "
+            f"end={end}, check_data_length={check_data_length}, limit_nums={limit_nums}, sector={sector}"
+        )
         if self.interval == "1d" and pd.Timestamp(end) > pd.Timestamp(pd.Timestamp.now().strftime("%Y-%m-%d")):
             raise ValueError(f"end_date: {end} is greater than the current date.")
 
@@ -377,8 +396,13 @@ class Run(BaseRun):
             limit_nums=limit_nums,
             sector=sector,
         )
+        logger.info("download_data done")
 
     def normalize_data(self, date_field_name: str = "date", symbol_field_name: str = "symbol", **kwargs):
+        logger.info(
+            f"normalize_data: source_dir={self.source_dir}, normalize_dir={self.normalize_dir}, "
+            f"date_field_name={date_field_name}, symbol_field_name={symbol_field_name}, kwargs={kwargs}"
+        )
         _class = getattr(self._cur_module, self.normalize_class_name)
         yc = Normalize(
             source_dir=self.source_dir,
@@ -393,15 +417,26 @@ class Run(BaseRun):
             **kwargs,
         )
         yc.normalize()
+        logger.info("normalize_data done")
 
     def dump_bin(
         self,
-        qlib_dir: str,
+        qlib_dir: str = None,
         freq: str = None,
         exclude_fields: str = "symbol,date",
         max_workers: int = 16,
     ):
         """将 normalize 后的 CSV 转为 qlib bin 格式"""
+        if qlib_dir is None:
+            qlib_dir = (
+                "~/.qlib/qlib_data/cn_data"
+                if self.interval == "1d"
+                else "~/.qlib/qlib_data/cn_data_1min"
+            )
+        logger.info(
+            f"dump_bin: normalize_dir={self.normalize_dir}, qlib_dir={qlib_dir}, "
+            f"freq={freq}, exclude_fields={exclude_fields}, max_workers={max_workers}"
+        )
         _freq = freq or ("day" if self.interval == "1d" else "1min")
         _dump = DumpDataAll(
             data_path=self.normalize_dir,
@@ -413,10 +448,12 @@ class Run(BaseRun):
             exclude_fields=exclude_fields,
         )
         _dump.dump()
+        logger.info("dump_bin done")
 
     @staticmethod
     def dump_index_instruments(qlib_dir: str):
         """为每个板块/指数生成成分股 instruments 文件"""
+        logger.info(f"dump_index_instruments: qlib_dir={qlib_dir}")
         qlib_dir = Path(qlib_dir).expanduser().resolve()
         instruments_dir = qlib_dir / "instruments"
         instruments_dir.mkdir(parents=True, exist_ok=True)
@@ -452,6 +489,7 @@ class Run(BaseRun):
                 logger.info(f"{sector_name} ({index_name}): {len(stocks)} 只成分股写入 {out_path.name}")
             except Exception as e:
                 logger.warning(f"获取 {sector_name} 成分股失败: {e}")
+        logger.info("dump_index_instruments done")
 
 
 if __name__ == "__main__":

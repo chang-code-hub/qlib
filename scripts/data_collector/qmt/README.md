@@ -26,7 +26,7 @@ pip install -r requirements.txt
 
 ### 1. Download
 
-下载原始数据到 `source_dir`（默认 `source/`）。
+下载原始数据到 `source_dir`（日频默认 `~/.qlib/qlib_data/source/`，分钟级默认 `~/.qlib/qlib_data/source_1min/`）。
 
 ```bash
 # 日线数据（全部 A 股 + 主要指数）
@@ -46,7 +46,7 @@ python scripts/data_collector/qmt/collector.py download_data --interval 1d --sta
 
 | 参数 | 说明 | 默认值 |
 |---|---|---|
-| `source_dir` | 原始数据保存目录 | `source/` |
+| `source_dir` | 原始数据保存目录 | 日频:`~/.qlib/qlib_data/source/`, 分钟:`~/.qlib/qlib_data/source_1min/` |
 | `interval` | 频率，`1d` 或 `1min` | `1d` |
 | `start` | 开始日期（含） | 日线:`2010-01-01`, 分钟:`2020-01-01` |
 | `end` | 结束日期（不含） | 明天 |
@@ -58,18 +58,14 @@ python scripts/data_collector/qmt/collector.py download_data --interval 1d --sta
 
 ### 2. Normalize
 
-对原始 CSV 进行标准化处理，输出到 `normalize_dir`（默认 `normalize/`）。
+对原始 CSV 进行标准化处理，输出到 `normalize_dir`（日频默认 `~/.qlib/qlib_data/normalize/`，分钟级默认 `~/.qlib/qlib_data/normalize_1min/`）。
 
 ```bash
 # 日线标准化
-python scripts/data_collector/qmt/collector.py normalize_data --interval 1d \
-    --source_dir scripts/data_collector/qmt/source \
-    --normalize_dir scripts/data_collector/qmt/normalize
+python scripts/data_collector/qmt/collector.py normalize_data --interval 1d
 
 # 分钟线标准化
-python scripts/data_collector/qmt/collector.py normalize_data --interval 1min \
-    --source_dir scripts/data_collector/qmt/source \
-    --normalize_dir scripts/data_collector/qmt/normalize
+python scripts/data_collector/qmt/collector.py normalize_data --interval 1min
 ```
 
 ### 3. Dump Bin
@@ -77,15 +73,15 @@ python scripts/data_collector/qmt/collector.py normalize_data --interval 1min \
 将标准化后的数据转为 qlib 可用的 `.bin` 格式。
 
 ```bash
-# 日线转 bin
-python scripts/data_collector/qmt/collector.py dump_bin \
-    --qlib_dir scripts/data_collector/qmt/qlib_data \
-    --freq day
+# 日线转 bin（默认输出到 ~/.qlib/qlib_data/cn_data）
+python scripts/data_collector/qmt/collector.py dump_bin --freq day
 
-# 分钟线转 bin
+# 分钟线转 bin（默认输出到 ~/.qlib/qlib_data/cn_data_1min）
+python scripts/data_collector/qmt/collector.py dump_bin --interval 1min --freq 1min
+
+# 指定输出目录
 python scripts/data_collector/qmt/collector.py dump_bin \
-    --qlib_dir scripts/data_collector/qmt/qlib_data_1min \
-    --freq 1min
+    --qlib_dir /custom/path/to/qlib_data --freq day
 ```
 
 ### 4. Dump Index Instruments
@@ -93,8 +89,12 @@ python scripts/data_collector/qmt/collector.py dump_bin \
 为每个板块/指数生成成分股 instruments 文件（如 `csi300.txt`、`csi500.txt` 等），供 `D.instruments("csi300")` 使用。
 
 ```bash
+# 默认使用 ~/.qlib/qlib_data/cn_data
+python scripts/data_collector/qmt/collector.py dump_index_instruments
+
+# 指定目录
 python scripts/data_collector/qmt/collector.py dump_index_instruments \
-    --qlib_dir scripts/data_collector/qmt/qlib_data
+    --qlib_dir ~/.qlib/qlib_data/cn_data
 ```
 
 生成的文件：
@@ -119,14 +119,14 @@ python scripts/data_collector/qmt/collector.py download_data \
 # 标准化
 python scripts/data_collector/qmt/collector.py normalize_data --interval 1d
 
-# 转 bin
+# 转 bin（输出到 ~/.qlib/qlib_data/cn_data）
 python scripts/data_collector/qmt/collector.py dump_bin --freq day
 
 # 使用 qlib 加载验证
 python -c "
 import qlib
 from qlib.data import D
-qlib.init(provider_uri='scripts/data_collector/qmt/qlib_data')
+qlib.init(provider_uri='~/.qlib/qlib_data/cn_data')
 print(D.features(D.instruments('all'), ['\$close'], freq='day').head())
 "
 ```
