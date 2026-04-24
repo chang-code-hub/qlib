@@ -4,7 +4,7 @@
 import sys
 import copy
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Union
 
 import fire
 import numpy as np
@@ -233,19 +233,19 @@ class QMTCollector(BaseCollector, QMTBase):
         instrument_path = self.save_dir.joinpath(f"{symbol}.csv")
         df["symbol"] = symbol
 
-        # 如果旧 CSV 的时间范围和新数据一致，跳过写入
         if instrument_path.exists():
             try:
                 old_df = pd.read_csv(instrument_path)
-                if (
-                    not old_df.empty
-                    and "date" in old_df.columns
-                    and old_df["date"].min() == df["date"].min()
-                    and old_df["date"].max() == df["date"].max()
-                ):
+                if not old_df.empty and "date" in old_df.columns:
+                    # 合并新旧数据，按日期去重（新数据优先），排序后保存
+                    combined = pd.concat([old_df, df], ignore_index=True)
+                    combined = combined.drop_duplicates(subset=["date"], keep="last")
+                    combined = combined.sort_values("date").reset_index(drop=True)
+                    combined.to_csv(instrument_path, index=False)
                     return
             except Exception:
                 pass
+            # 读取旧文件失败时，删除旧文件并用新数据覆盖
             instrument_path.unlink()
 
         df.to_csv(instrument_path, index=False)
@@ -451,44 +451,56 @@ class Run(BaseRun):
         logger.info("dump_bin done")
 
     @staticmethod
-    def dump_index_instruments(qlib_dir: str):
-        """为每个板块/指数生成成分股 instruments 文件"""
-        logger.info(f"dump_index_instruments: qlib_dir={qlib_dir}")
-        qlib_dir = Path(qlib_dir).expanduser().resolve()
-        instruments_dir = qlib_dir / "instruments"
-        instruments_dir.mkdir(parents=True, exist_ok=True)
+    def dump_index_instruments(qlib_dir: Union[str, list]):
+        """为每个板块/指数生成成分股 instruments 文件
 
-        # 读取 all.txt 获取每个 symbol 的 start/end
-        all_txt = instruments_dir / "all.txt"
-        symbol_dates = {}
-        if all_txt.exists():
-            with open(all_txt, "r", encoding="utf-8") as f:
-                for line in f:
-                    parts = line.strip().split("\t")
-                    if len(parts) >= 3:
-                        symbol_dates[parts[0]] = (parts[1], parts[2])
+        支持传入单个路径或多个路径，会自动分发到对应的 instruments 目录。
+        """
+        if isinstance(qlib_dir, str):
+            qlib_dirs = [qlib_dir]
+        else:
+            qlib_dirs = qlib_dir
 
-        for _, sector_name, index_name in QMTBase.INDEX_SECTORS:
-            try:
-                stocks = xtdata.get_stock_list_in_sector(sector_name)
-                if not stocks:
-                    continue
+        for qd in qlib_dirs:
+            logger.info(f"dump_index_instruments: qlib_dir={qd}")
+            path = Path(qd).expanduser().resolve()
+            if path.name == "instruments":
+                instruments_dir = path
+            else:
+                instruments_dir = path / "instruments"
+            instruments_dir.mkdir(parents=True, exist_ok=True)
 
-                out_path = instruments_dir / f"{index_name}.txt"
+            # 读取 all.txt 获取每个 symbol 的 start/end
+            all_txt = instruments_dir / "all.txt"
+            symbol_dates = {}
+            if all_txt.exists():
+                with open(all_txt, "r", encoding="utf-8") as f:
+                    for line in f:
+                        parts = line.strip().split("\t")
+                        if len(parts) >= 3:
+                            symbol_dates[parts[0]] = (parts[1], parts[2])
 
-                lines = []
-                for stock in sorted(stocks):
-                    s_code, s_ex = stock.split(".")
-                    qlib_symbol = f"{s_ex.upper()}{s_code}"
-                    start, end = symbol_dates.get(qlib_symbol, ("2000-01-01", "2099-12-31"))
-                    lines.append(f"{qlib_symbol}\t{start}\t{end}")
+            for _, sector_name, index_name in QMTBase.INDEX_SECTORS:
+                try:
+                    stocks = xtdata.get_stock_list_in_sector(sector_name)
+                    if not stocks:
+                        continue
 
-                with open(out_path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(lines))
+                    out_path = instruments_dir / f"{index_name}.txt"
 
-                logger.info(f"{sector_name} ({index_name}): {len(stocks)} 只成分股写入 {out_path.name}")
-            except Exception as e:
-                logger.warning(f"获取 {sector_name} 成分股失败: {e}")
+                    lines = []
+                    for stock in sorted(stocks):
+                        s_code, s_ex = stock.split(".")
+                        qlib_symbol = f"{s_ex.upper()}{s_code}"
+                        start, end = symbol_dates.get(qlib_symbol, ("2000-01-01", "2099-12-31"))
+                        lines.append(f"{qlib_symbol}\t{start}\t{end}")
+
+                    with open(out_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join(lines))
+
+                    logger.info(f"{sector_name} ({index_name}): {len(stocks)} 只成分股写入 {out_path.name}")
+                except Exception as e:
+                    logger.warning(f"获取 {sector_name} 成分股失败: {e}")
         logger.info("dump_index_instruments done")
 
 
