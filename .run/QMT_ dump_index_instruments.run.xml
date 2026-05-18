@@ -17,7 +17,7 @@
     <EXTENSION ID="PythonCoverageRunConfigurationExtension" runner="coverage.py" />
     <option name="RUN_TOOL" value="" />
     <option name="SCRIPT_NAME" value="$PROJECT_DIR$/scripts/data_collector/qmt/collector.py" />
-    <option name="PARAMETERS" value="dump_index_instruments --qlib_dir $PROJECT_DIR$/scripts/data_collector/qmt/qlib_data" />
+    <option name="PARAMETERS" value="dump_index_instruments --qlib_dir ~/.qlib/qlib_data/cn_data/instruments --qlib_dir ~/.qlib/qlib_data/cn_data_1min/instruments" />
     <option name="SHOW_COMMAND_LINE" value="false" />
     <option name="EMULATE_TERMINAL" value="true" />
     <option name="MODULE_MODE" value="false" />

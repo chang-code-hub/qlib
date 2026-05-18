@@ -49,7 +49,7 @@ class QMTCollector(BaseCollector, QMTBase):
         delay=0,
         check_data_length=None,
         limit_nums=None,
-        sector="沪深A股",
+        sector="沪深A股,沪深ETF,沪深指数",
     ):
         logger.info(
             f"QMTCollector init: save_dir={save_dir}, start={start}, end={end}, "
@@ -73,8 +73,12 @@ class QMTCollector(BaseCollector, QMTBase):
         self._qmt_end = self.end_datetime.strftime("%Y%m%d")
 
     def get_instrument_list(self):
-        stocks = xtdata.get_stock_list_in_sector(self.sector)
-        symbols = self.all_indices + list(stocks)
+        sectors = [s.strip() for s in self.sector.split(",")]
+        stocks = []
+        for sec in sectors:
+            stocks.extend(xtdata.get_stock_list_in_sector(sec))
+        stocks = sorted(set(stocks))
+        symbols = self.all_indices + stocks
         logger.info(f"{self.sector} {len(stocks)}, 沪深指数 {len(self.all_indices)}")
         return symbols
 
@@ -378,7 +382,7 @@ class Run(BaseRun):
         end=None,
         check_data_length=None,
         limit_nums=None,
-        sector="沪深A股",
+        sector="沪深A股,沪深ETF,沪深指数",
     ):
         logger.info(
             f"download_data: max_collector_count={max_collector_count}, delay={delay}, start={start}, "
